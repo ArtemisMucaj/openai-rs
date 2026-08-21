@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::message::Message;
+use super::tool::Tool;
 
 /// A JSON Schema the model's output must conform to.
 ///
@@ -55,6 +56,9 @@ pub struct ChatRequest {
     pub max_output_tokens: Option<u32>,
     /// Structured-output constraint, when the caller needs parseable JSON.
     pub schema: Option<JsonSchema>,
+    /// Tools the model may call. Empty means a plain completion, which is what
+    /// every caller predating tool support gets.
+    pub tools: Vec<Tool>,
 }
 
 impl ChatRequest {
@@ -88,6 +92,22 @@ impl ChatRequest {
     pub fn with_schema(mut self, schema: JsonSchema) -> Self {
         self.schema = Some(schema);
         self
+    }
+
+    /// Offer `tools` to the model.
+    pub fn with_tools(mut self, tools: Vec<Tool>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    pub fn with_tool(mut self, tool: Tool) -> Self {
+        self.tools.push(tool);
+        self
+    }
+
+    /// Whether the caller offered any tool.
+    pub fn has_tools(&self) -> bool {
+        !self.tools.is_empty()
     }
 
     /// A copy with the structured-output constraint dropped — the retry the

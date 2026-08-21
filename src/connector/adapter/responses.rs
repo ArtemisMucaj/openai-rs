@@ -20,7 +20,7 @@ use super::protocol::{
 };
 use super::sse::SseDecoder;
 use super::transport::{read_body, Transport};
-use crate::domain::{ChatRequest, OpenAiError};
+use crate::domain::{ChatRequest, OpenAiError, Reply, Tool, ToolCall};
 
 /// Retries for the intermittently-gated Responses endpoint. Some providers
 /// (GitHub Copilot) answer `403` on a fraction of requests regardless of
@@ -34,8 +34,18 @@ const GATED_403_BACKOFF: Duration = Duration::from_millis(400);
 /// Event type carrying incremental assistant text on the SSE stream.
 const TEXT_DELTA_EVENT: &str = "response.output_text.delta";
 
+/// Event announcing a new output item, including a tool call.
+const ITEM_ADDED_EVENT: &str = "response.output_item.added";
+/// Event carrying a slice of a tool call's arguments.
+const ARGS_DELTA_EVENT: &str = "response.function_call_arguments.delta";
+/// Event carrying a tool call's complete arguments.
+const ARGS_DONE_EVENT: &str = "response.function_call_arguments.done";
+
 /// Output item type carrying user-facing text; `reasoning` and tool items do not.
 const MESSAGE_ITEM: &str = "message";
+
+/// Output item type carrying a tool call.
+const FUNCTION_CALL_ITEM: &str = "function_call";
 
 /// Content part type holding assistant text.
 const OUTPUT_TEXT_PART: &str = "output_text";
@@ -55,6 +65,32 @@ struct ResponsesRequest<'a> {
     /// unlike Chat Completions' top-level `response_format`.
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<TextConfig>,
+    /// The Responses API declares a tool flat, unlike Chat Completions' nesting
+    /// under `function`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<WireTool>,
+}
+
+/// `{"type":"function","name":…,"description":…,"parameters":…}`.
+#[derive(Serialize)]
+struct WireTool {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    parameters: serde_json::Value,
+}
+
+impl From<&Tool> for WireTool {
+    fn from(tool: &Tool) -> Self {
+        Self {
+            kind: "function",
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -91,6 +127,26 @@ struct OutputItem {
     kind: String,
     #[serde(default)]
     content: Vec<ContentPart>,
+    /// `call_id` is what a later turn references when reporting the result;
+    /// `id` identifies the output item itself, so the former is preferred.
+    #[serde(default)]
+    call_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+impl OutputItem {
+    fn into_call(self) -> Option<ToolCall> {
+        Some(ToolCall {
+            id: self.call_id.or(self.id),
+            name: self.name?,
+            arguments: self.arguments.unwrap_or_else(|| "{}".to_string()),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -102,6 +158,23 @@ struct ContentPart {
 }
 
 impl ResponsesBody {
+    /// A tool call when the model made one, otherwise the assistant text.
+    fn into_reply(self) -> Option<Reply> {
+        let (calls, rest): (Vec<OutputItem>, Vec<OutputItem>) = self
+            .output
+            .into_iter()
+            .partition(|item| item.kind == FUNCTION_CALL_ITEM);
+
+        let calls: Vec<ToolCall> = calls
+            .into_iter()
+            .filter_map(OutputItem::into_call)
+            .collect();
+        if !calls.is_empty() {
+            return Some(Reply::ToolCalls(calls));
+        }
+        Self { output: rest }.into_text().map(Reply::Text)
+    }
+
     /// Concatenate the `output_text` parts of every message item, skipping
     /// reasoning and tool items.
     fn into_text(self) -> Option<String> {
@@ -127,6 +200,16 @@ struct StreamEvent {
     kind: String,
     #[serde(default)]
     delta: Option<String>,
+    /// Which output slot this event concerns, when several are in flight.
+    #[serde(default)]
+    output_index: usize,
+    /// Present on `response.output_item.added`.
+    #[serde(default)]
+    item: Option<OutputItem>,
+    /// Present on `response.function_call_arguments.done`, carrying the whole
+    /// argument string.
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 /// Run `request` against the Responses API, streaming to `sink` when present.
@@ -135,7 +218,7 @@ pub(crate) async fn execute(
     model: &str,
     request: &ChatRequest,
     sink: TokenSink<'_>,
-) -> Result<String, ProtocolError> {
+) -> Result<Reply, ProtocolError> {
     let body = ResponsesRequest {
         model,
         input: request
@@ -157,6 +240,7 @@ pub(crate) async fn execute(
                 schema: schema.schema.clone(),
             },
         }),
+        tools: request.tools.iter().map(WireTool::from).collect(),
     };
 
     let path = &transport.routes().responses;
@@ -196,7 +280,7 @@ pub(crate) async fn execute(
                 )))
             })?;
             parsed
-                .into_text()
+                .into_reply()
                 .ok_or(ProtocolError::fatal(OpenAiError::EmptyResponse))
         }
     }
@@ -233,10 +317,11 @@ async fn send_with_gate_retry<B: Serialize>(
 async fn read_stream(
     response: reqwest::Response,
     tokens: &tokio::sync::mpsc::UnboundedSender<String>,
-) -> Result<String, OpenAiError> {
+) -> Result<Reply, OpenAiError> {
     let mut bytes = response.bytes_stream();
     let mut decoder = SseDecoder::new();
     let mut full_text = String::new();
+    let mut slots: Vec<CallSlot> = Vec::new();
 
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk
@@ -249,19 +334,89 @@ async fn read_stream(
             let Ok(event) = serde_json::from_str::<StreamEvent>(&payload) else {
                 continue;
             };
-            if event.kind != TEXT_DELTA_EVENT {
-                continue;
-            }
-            if let Some(text) = event.delta {
-                full_text.push_str(&text);
-                // A dropped receiver just means nobody is watching the tokens;
-                // the full text is still assembled and returned.
-                let _ = tokens.send(text);
+
+            match event.kind.as_str() {
+                TEXT_DELTA_EVENT => {
+                    if let Some(text) = event.delta {
+                        full_text.push_str(&text);
+                        // A dropped receiver just means nobody is watching the
+                        // tokens; the full text is still assembled and returned.
+                        let _ = tokens.send(text);
+                    }
+                }
+
+                // A tool call arrives across three events. It is accumulated
+                // rather than forwarded: half an argument string is not
+                // something a caller can act on.
+                ITEM_ADDED_EVENT => {
+                    let Some(item) = event.item else { continue };
+                    if item.kind != FUNCTION_CALL_ITEM {
+                        continue;
+                    }
+                    let slot = slot_at(&mut slots, event.output_index);
+                    slot.id = item.call_id.or(item.id);
+                    slot.name = item.name;
+                    if let Some(arguments) = item.arguments {
+                        slot.arguments.push_str(&arguments);
+                    }
+                }
+
+                ARGS_DELTA_EVENT => {
+                    if let Some(delta) = event.delta {
+                        slot_at(&mut slots, event.output_index)
+                            .arguments
+                            .push_str(&delta);
+                    }
+                }
+
+                ARGS_DONE_EVENT => {
+                    // Authoritative: a dropped delta would leave the
+                    // accumulated string holed, and this carries the whole one.
+                    if let Some(arguments) = event.arguments {
+                        slot_at(&mut slots, event.output_index).arguments = arguments;
+                    }
+                }
+
+                _ => {}
             }
         }
     }
 
-    Ok(full_text)
+    let calls: Vec<ToolCall> = slots.into_iter().filter_map(CallSlot::into_call).collect();
+    if !calls.is_empty() {
+        return Ok(Reply::ToolCalls(calls));
+    }
+    Ok(Reply::Text(full_text))
+}
+
+/// One tool call being accumulated across stream events.
+#[derive(Default)]
+struct CallSlot {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+impl CallSlot {
+    fn into_call(self) -> Option<ToolCall> {
+        Some(ToolCall {
+            id: self.id,
+            name: self.name?,
+            arguments: if self.arguments.is_empty() {
+                "{}".to_string()
+            } else {
+                self.arguments
+            },
+        })
+    }
+}
+
+/// The slot for `index`, growing the vector as needed.
+fn slot_at(slots: &mut Vec<CallSlot>, index: usize) -> &mut CallSlot {
+    if slots.len() <= index {
+        slots.resize_with(index + 1, CallSlot::default);
+    }
+    &mut slots[index]
 }
 
 #[cfg(test)]
@@ -338,6 +493,7 @@ mod tests {
                     schema: serde_json::json!({"type": "object"}),
                 },
             }),
+            tools: Vec::new(),
         };
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["text"]["format"]["type"], "json_schema");
@@ -357,6 +513,7 @@ mod tests {
             temperature: Some(0.0),
             max_output_tokens: Some(256),
             text: None,
+            tools: Vec::new(),
         };
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("text").is_none());

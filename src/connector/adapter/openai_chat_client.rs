@@ -16,7 +16,7 @@ use super::protocol::{ProtocolError, TokenSink};
 use super::transport::Transport;
 use super::{chat_completions, responses};
 use crate::application::ChatClient;
-use crate::domain::{ChatRequest, Endpoint, OpenAiError};
+use crate::domain::{ChatRequest, Endpoint, OpenAiError, Reply};
 
 /// Which protocol to speak.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,18 +122,18 @@ impl OpenAiChatClient {
     }
 
     /// Send `request`, falling back across protocols and schema constraints as
-    /// needed, and return the assistant's text.
+    /// needed, and return whatever the model produced.
     async fn dispatch(
         &self,
         request: &ChatRequest,
         sink: TokenSink<'_>,
-    ) -> Result<String, OpenAiError> {
+    ) -> Result<Reply, OpenAiError> {
         let first = self.preferred_flavor();
 
         match self.attempt(first, request, sink).await {
-            Ok(text) => {
+            Ok(reply) => {
                 self.remember(first);
-                Ok(text)
+                Ok(reply)
             }
             Err(ProtocolError::WrongApi(original)) => {
                 let second = first.other();
@@ -144,9 +144,9 @@ impl OpenAiChatClient {
                     second.name()
                 );
                 match self.attempt(second, request, sink).await {
-                    Ok(text) => {
+                    Ok(reply) => {
                         self.remember(second);
-                        Ok(text)
+                        Ok(reply)
                     }
                     Err(error) => {
                         // Both protocols refused. The second error is the one
@@ -171,7 +171,7 @@ impl OpenAiChatClient {
         flavor: ApiFlavor,
         request: &ChatRequest,
         sink: TokenSink<'_>,
-    ) -> Result<String, ProtocolError> {
+    ) -> Result<Reply, ProtocolError> {
         match self.execute(flavor, request, sink).await {
             Err(ProtocolError::SchemaUnsupported) if request.schema.is_some() => {
                 warn!(
@@ -191,7 +191,7 @@ impl OpenAiChatClient {
         flavor: ApiFlavor,
         request: &ChatRequest,
         sink: TokenSink<'_>,
-    ) -> Result<String, ProtocolError> {
+    ) -> Result<Reply, ProtocolError> {
         let model = self.model_for(request);
         match flavor {
             ApiFlavor::Responses => responses::execute(&self.transport, model, request, sink).await,
@@ -210,7 +210,25 @@ impl OpenAiChatClient {
 #[async_trait]
 impl ChatClient for OpenAiChatClient {
     async fn chat(&self, request: &ChatRequest) -> Result<String, OpenAiError> {
+        // The text contract predates tool calling: a caller on this path did
+        // not ask for tools, and a model that calls one anyway has produced no
+        // answer to return.
+        self.dispatch(request, None)
+            .await?
+            .into_text()
+            .ok_or(OpenAiError::EmptyResponse)
+    }
+
+    async fn chat_with_tools(&self, request: &ChatRequest) -> Result<Reply, OpenAiError> {
         self.dispatch(request, None).await
+    }
+
+    async fn chat_stream_with_tools(
+        &self,
+        request: &ChatRequest,
+        tokens: UnboundedSender<String>,
+    ) -> Result<Reply, OpenAiError> {
+        self.dispatch(request, Some(&tokens)).await
     }
 
     async fn chat_stream(
@@ -218,7 +236,12 @@ impl ChatClient for OpenAiChatClient {
         request: &ChatRequest,
         tokens: UnboundedSender<String>,
     ) -> Result<String, OpenAiError> {
-        self.dispatch(request, Some(&tokens)).await
+        // As with `chat`: this contract returns text, so a tool call means the
+        // model produced no answer for this caller to receive.
+        self.dispatch(request, Some(&tokens))
+            .await?
+            .into_text()
+            .ok_or(OpenAiError::EmptyResponse)
     }
 }
 

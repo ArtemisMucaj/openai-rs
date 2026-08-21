@@ -9,6 +9,8 @@ anything else speaking the same wire protocol.
 - **Streaming** over SSE on both protocols.
 - **Structured output** via JSON Schema, with an automatic unconstrained retry
   when a server cannot honor the constraint.
+- **Tool calling** on both protocols, buffered and streamed, behind one neutral
+  `Tool`/`ToolCall` pair — the wire shapes differ, the API does not.
 - **Model discovery** and **embeddings** behind the same configuration.
 - **No configuration resolution.** No environment variables are read, no files
   are touched. The caller resolves credentials and hands over an `Endpoint`.
@@ -58,6 +60,53 @@ The schema is sent as `text.format` on the Responses API and as
 `response_format` on Chat Completions. If the server rejects it — some local
 engines cannot grammar-constrain every schema — the call is retried
 unconstrained rather than failing, so callers should still parse defensively.
+
+### Tool calling
+
+Declare a `Tool`; get back either text or the calls the model made. The two
+protocols disagree about shape — Chat Completions nests a tool under `function`
+and reports calls in `choices[].message.tool_calls[]`, the Responses API
+declares tools flat and reports `output[]` items typed `function_call` — and
+neither shape reaches the caller.
+
+```rust
+use openai_rs::{ChatClient, ChatRequest, Reply, Tool};
+
+let request = ChatRequest::from_prompt("You are terse.", "What is the weather in Paris?")
+    .with_tool(
+        Tool::new(
+            "get_weather",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            }),
+        )
+        .describe("Look up the current weather in a city"),
+    );
+
+match client.chat_with_tools(&request).await? {
+    Reply::Text(answer) => println!("{answer}"),
+    Reply::ToolCalls(calls) => {
+        for call in calls {
+            println!("{} {}", call.name, call.arguments);
+        }
+    }
+}
+```
+
+`chat_stream_with_tools` is the streaming twin: assistant text is forwarded
+token by token, while a tool call is accumulated and delivered whole — half an
+argument string is not something a caller can act on.
+
+`arguments` stays the raw string the wire carried rather than a parsed value.
+Models emit almost-JSON often enough that parsing here would force this crate to
+decide what to do about it, which is the caller's decision; `parse_arguments()`
+gives the strict reading when that is what you want.
+
+`chat`, `chat_stream`, and `complete` are unchanged and still return `String`.
+A model that calls a tool on those paths has produced no text answer, so they
+report `EmptyResponse` rather than silently returning `""`.
 
 ### Model discovery and embeddings
 
