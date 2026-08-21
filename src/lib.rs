@@ -64,5 +64,5 @@ pub use connector::{
 };
 pub use domain::{
     l2_normalize, ApiRoutes, ChatRequest, EmbeddingOptions, Endpoint, JsonSchema, Message, Model,
-    ModelLimits, OpenAiError, Role, DEFAULT_BATCH_SIZE, DEFAULT_TIMEOUT,
+    ModelLimits, OpenAiError, Reply, Role, Tool, ToolCall, DEFAULT_BATCH_SIZE, DEFAULT_TIMEOUT,
 };

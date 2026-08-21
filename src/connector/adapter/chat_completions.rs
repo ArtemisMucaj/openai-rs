@@ -13,7 +13,7 @@ use super::protocol::{
 };
 use super::sse::{SseDecoder, DONE_SENTINEL};
 use super::transport::{read_body, Transport};
-use crate::domain::{ChatRequest, OpenAiError};
+use crate::domain::{ChatRequest, OpenAiError, Reply, Tool, ToolCall};
 
 #[derive(Serialize)]
 struct ChatCompletionsRequest<'a> {
@@ -26,6 +26,38 @@ struct ChatCompletionsRequest<'a> {
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
+    /// Chat Completions nests a tool under `function`, unlike the Responses API.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<WireTool>,
+}
+
+/// `{"type":"function","function":{name, description, parameters}}`.
+#[derive(Serialize)]
+struct WireTool {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: WireFunction,
+}
+
+#[derive(Serialize)]
+struct WireFunction {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    parameters: serde_json::Value,
+}
+
+impl From<&Tool> for WireTool {
+    fn from(tool: &Tool) -> Self {
+        Self {
+            kind: "function",
+            function: WireFunction {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -65,6 +97,8 @@ struct Choice {
 struct ResponseMessage {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<WireToolCall>,
     /// Some reasoning models route the whole answer into a separate reasoning
     /// channel and leave `content` empty. Falling back to it keeps the response
     /// from being lost.
@@ -72,7 +106,54 @@ struct ResponseMessage {
     reasoning_content: Option<String>,
 }
 
+/// `{"id":…,"type":"function","function":{"name":…,"arguments":"…"}}`.
+#[derive(Deserialize)]
+struct WireToolCall {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: WireCallFunction,
+}
+
+#[derive(Default, Deserialize)]
+struct WireCallFunction {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+impl WireToolCall {
+    fn into_call(self) -> Option<ToolCall> {
+        Some(ToolCall {
+            id: self.id,
+            name: self.function.name?,
+            // An argument-less call is legitimate for a no-parameter tool, and
+            // some servers omit the field entirely rather than sending "{}".
+            arguments: self.function.arguments.unwrap_or_else(|| "{}".to_string()),
+        })
+    }
+}
+
 impl ResponseMessage {
+    fn into_reply(self) -> Option<Reply> {
+        let calls: Vec<ToolCall> = self
+            .tool_calls
+            .into_iter()
+            .filter_map(WireToolCall::into_call)
+            .collect();
+        if !calls.is_empty() {
+            return Some(Reply::ToolCalls(calls));
+        }
+        Self {
+            content: self.content,
+            reasoning_content: self.reasoning_content,
+            tool_calls: Vec::new(),
+        }
+        .into_text()
+        .map(Reply::Text)
+    }
+
     fn into_text(self) -> Option<String> {
         self.content
             .filter(|text| !text.trim().is_empty())
@@ -99,6 +180,19 @@ struct StreamChoice {
 struct StreamDelta {
     #[serde(default)]
     content: Option<String>,
+    /// Tool calls arrive in pieces, each tagged with the index it belongs to.
+    #[serde(default)]
+    tool_calls: Vec<StreamToolCall>,
+}
+
+#[derive(Deserialize)]
+struct StreamToolCall {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: WireCallFunction,
 }
 
 /// Run `request` against Chat Completions, streaming to `sink` when present.
@@ -107,7 +201,7 @@ pub(crate) async fn execute(
     model: &str,
     request: &ChatRequest,
     sink: TokenSink<'_>,
-) -> Result<String, ProtocolError> {
+) -> Result<Reply, ProtocolError> {
     let body = ChatCompletionsRequest {
         model,
         messages: request
@@ -129,6 +223,7 @@ pub(crate) async fn execute(
                 schema: schema.schema.clone(),
             },
         }),
+        tools: request.tools.iter().map(WireTool::from).collect(),
     };
 
     let path = &transport.routes().chat_completions;
@@ -170,20 +265,25 @@ pub(crate) async fn execute(
                 .choices
                 .into_iter()
                 .next()
-                .and_then(|choice| choice.message.into_text())
+                .and_then(|choice| choice.message.into_reply())
                 .ok_or(ProtocolError::fatal(OpenAiError::EmptyResponse))
         }
     }
 }
 
 /// Consume the SSE stream, forwarding content deltas until `[DONE]`.
+///
+/// Text is sent to `tokens` as it arrives. Tool-call deltas are accumulated
+/// instead: a call is only meaningful once complete, and half its arguments are
+/// not something a caller can act on.
 async fn read_stream(
     response: reqwest::Response,
     tokens: &tokio::sync::mpsc::UnboundedSender<String>,
-) -> Result<String, OpenAiError> {
+) -> Result<Reply, OpenAiError> {
     let mut bytes = response.bytes_stream();
     let mut decoder = SseDecoder::new();
     let mut full_text = String::new();
+    let mut slots: Vec<CallSlot> = Vec::new();
 
     'outer: while let Some(chunk) = bytes.next().await {
         let chunk =
@@ -199,19 +299,60 @@ async fn read_stream(
             let Ok(chunk) = serde_json::from_str::<StreamChunk>(&payload) else {
                 continue;
             };
-            if let Some(text) = chunk
-                .choices
-                .into_iter()
-                .next()
-                .and_then(|choice| choice.delta.content)
-            {
+            let Some(choice) = chunk.choices.into_iter().next() else {
+                continue;
+            };
+
+            for delta in choice.delta.tool_calls {
+                if slots.len() <= delta.index {
+                    slots.resize_with(delta.index + 1, CallSlot::default);
+                }
+                let slot = &mut slots[delta.index];
+                if let Some(id) = delta.id {
+                    slot.id = Some(id);
+                }
+                if let Some(name) = delta.function.name {
+                    slot.name = Some(name);
+                }
+                if let Some(arguments) = delta.function.arguments {
+                    slot.arguments.push_str(&arguments);
+                }
+            }
+
+            if let Some(text) = choice.delta.content {
                 full_text.push_str(&text);
                 let _ = tokens.send(text);
             }
         }
     }
 
-    Ok(full_text)
+    let calls: Vec<ToolCall> = slots.into_iter().filter_map(CallSlot::into_call).collect();
+    if !calls.is_empty() {
+        return Ok(Reply::ToolCalls(calls));
+    }
+    Ok(Reply::Text(full_text))
+}
+
+/// One tool call being accumulated across stream deltas.
+#[derive(Default)]
+struct CallSlot {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+impl CallSlot {
+    fn into_call(self) -> Option<ToolCall> {
+        Some(ToolCall {
+            id: self.id,
+            name: self.name?,
+            arguments: if self.arguments.is_empty() {
+                "{}".to_string()
+            } else {
+                self.arguments
+            },
+        })
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +405,7 @@ mod tests {
                     schema: serde_json::json!({"type": "object"}),
                 },
             }),
+            tools: Vec::new(),
         };
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["response_format"]["type"], "json_schema");
@@ -282,6 +424,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             response_format: None,
+            tools: Vec::new(),
         };
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("temperature").is_none());

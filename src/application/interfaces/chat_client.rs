@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::domain::{ChatRequest, JsonSchema, OpenAiError};
+use crate::domain::{ChatRequest, JsonSchema, OpenAiError, Reply};
 
 /// Port for sending a conversation to a model and receiving text back.
 ///
@@ -31,6 +31,31 @@ pub trait ChatClient: Send + Sync {
         // still wants the return value.
         let _ = tokens.send(text.clone());
         Ok(text)
+    }
+
+    /// Run `request`, returning either the assistant's text or the tools the
+    /// model asked to call.
+    ///
+    /// The counterpart to [`Self::chat`] for callers that offered tools. The
+    /// default implementation reports text only, so a provider without tool
+    /// support still satisfies the contract.
+    async fn chat_with_tools(&self, request: &ChatRequest) -> Result<Reply, OpenAiError> {
+        self.chat(request).await.map(Reply::Text)
+    }
+
+    /// Run `request`, forwarding assistant text to `tokens` as it arrives, and
+    /// return either the full text or the tools the model asked to call.
+    ///
+    /// Only text is streamed. A tool call is accumulated and delivered whole:
+    /// half an argument string is not something a caller can act on, and a
+    /// partial call is indistinguishable from a complete one until the stream
+    /// ends.
+    async fn chat_stream_with_tools(
+        &self,
+        request: &ChatRequest,
+        tokens: UnboundedSender<String>,
+    ) -> Result<Reply, OpenAiError> {
+        self.chat_stream(request, tokens).await.map(Reply::Text)
     }
 
     /// Send a `system` context message followed by a `user` prompt.

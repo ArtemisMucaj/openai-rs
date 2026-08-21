@@ -94,6 +94,7 @@ cargo fmt && cargo clippy --all-targets
 
 | Suite | What it covers |
 |---|---|
+| `tests/tool_tests.rs` | Tool declaration shape per protocol, call parsing, streamed assembly |
 | `#[cfg(test)]` modules | Wire-format parsing, serialization shape, policy decisions, pure helpers |
 | `tests/chat_tests.rs` | Which endpoint is hit, how often, and in what order |
 | `tests/streaming_tests.rs` | Token delivery, fallback without replay, `[DONE]` handling |

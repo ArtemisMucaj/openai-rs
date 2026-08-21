@@ -10,6 +10,7 @@ pub mod error;
 pub mod message;
 pub mod model;
 pub mod request;
+pub mod tool;
 
 pub use embedding::{l2_normalize, EmbeddingOptions, DEFAULT_BATCH_SIZE};
 pub use endpoint::{ApiRoutes, Endpoint, DEFAULT_TIMEOUT};
@@ -17,3 +18,4 @@ pub use error::OpenAiError;
 pub use message::{Message, Role};
 pub use model::{Model, ModelLimits};
 pub use request::{ChatRequest, JsonSchema};
+pub use tool::{Reply, Tool, ToolCall};
