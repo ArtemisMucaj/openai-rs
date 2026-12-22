@@ -6,7 +6,9 @@
 //! what these assert is that one `Tool` in, and one `ToolCall` out, works
 //! whichever protocol answered.
 
-use openai_rs::{ApiFlavor, ChatClient, ChatRequest, Endpoint, OpenAiChatClient, Reply, Tool};
+use openai_rs::{
+    ApiFlavor, ChatClient, ChatRequest, Endpoint, Message, OpenAiChatClient, Reply, Tool, ToolCall,
+};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -386,4 +388,119 @@ async fn a_call_with_no_arguments_is_still_a_call() {
     let calls = reply.tool_calls();
     assert_eq!(calls[0].name, "Ping");
     assert_eq!(calls[0].arguments, "{}");
+}
+
+// ── Sending results back ────────────────────────────────────────────────────
+
+/// `request` after the model called two tools and both ran.
+fn request_with_results() -> ChatRequest {
+    let calls = vec![
+        ToolCall::new("Edit", r#"{"filePath":"/a"}"#).with_id("call_1"),
+        ToolCall::new("Edit", r#"{"filePath":"/b"}"#).with_id("call_2"),
+    ];
+    let mut request = request();
+    request
+        .messages
+        .push(Message::assistant_tool_calls(calls.clone()));
+    for (call, output) in calls.iter().zip(["edited", "no such file"]) {
+        request.messages.push(Message::tool_result(call, output));
+    }
+    request
+}
+
+#[tokio::test]
+async fn responses_takes_calls_and_results_as_separate_items() {
+    let server = MockServer::start().await;
+    let answer = serde_json::json!({"output": [{
+        "type": "message",
+        "content": [{"type": "output_text", "text": "Done."}],
+    }]});
+    mount(&server, RESPONSES_PATH, answer).await;
+
+    let reply = client_for(&server)
+        .chat_with_tools(&request_with_results())
+        .await
+        .unwrap();
+    assert_eq!(reply.text(), Some("Done."));
+
+    let input = &sent_body(&server).await["input"];
+    assert_eq!(
+        input.as_array().unwrap()[2..],
+        [
+            serde_json::json!({
+                "type": "function_call", "call_id": "call_1",
+                "name": "Edit", "arguments": r#"{"filePath":"/a"}"#,
+            }),
+            serde_json::json!({
+                "type": "function_call", "call_id": "call_2",
+                "name": "Edit", "arguments": r#"{"filePath":"/b"}"#,
+            }),
+            serde_json::json!({
+                "type": "function_call_output", "call_id": "call_1", "output": "edited",
+            }),
+            serde_json::json!({
+                "type": "function_call_output", "call_id": "call_2", "output": "no such file",
+            }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_takes_results_as_tool_messages() {
+    let server = MockServer::start().await;
+    let answer = serde_json::json!({"choices": [{"message": {"content": "Done."}}]});
+    mount(&server, CHAT_PATH, answer).await;
+
+    let reply = chat_client_for(&server)
+        .chat_with_tools(&request_with_results())
+        .await
+        .unwrap();
+    assert_eq!(reply.text(), Some("Done."));
+
+    let messages = &sent_body(&server).await["messages"];
+    assert_eq!(
+        messages.as_array().unwrap()[2..],
+        [
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "Edit", "arguments": r#"{"filePath":"/a"}"#},
+                    },
+                    {
+                        "id": "call_2", "type": "function",
+                        "function": {"name": "Edit", "arguments": r#"{"filePath":"/b"}"#},
+                    },
+                ],
+            }),
+            serde_json::json!({
+                "role": "tool", "tool_call_id": "call_1", "content": "edited",
+            }),
+            serde_json::json!({
+                "role": "tool", "tool_call_id": "call_2", "content": "no such file",
+            }),
+        ]
+    );
+    // Turns without tools keep exactly their old shape.
+    assert_eq!(
+        messages[1],
+        serde_json::json!({"role": "user", "content": "edit the file"})
+    );
+}
+
+#[tokio::test]
+async fn text_beside_a_call_is_kept() {
+    let server = MockServer::start().await;
+    mount(&server, RESPONSES_PATH, responses_tool_body()).await;
+    let mut request = request();
+    let mut turn = Message::assistant("Let me edit it.");
+    turn.tool_calls = vec![ToolCall::new("Edit", "{}").with_id("call_1")];
+    request.messages.push(turn);
+    client_for(&server).chat_with_tools(&request).await.unwrap();
+
+    let input = &sent_body(&server).await["input"];
+    assert_eq!(input[2]["content"], "Let me edit it.");
+    assert_eq!(input[3]["type"], "function_call");
 }

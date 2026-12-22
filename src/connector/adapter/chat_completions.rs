@@ -13,7 +13,7 @@ use super::protocol::{
 };
 use super::sse::{SseDecoder, DONE_SENTINEL};
 use super::transport::{read_body, Transport};
-use crate::domain::{ChatRequest, OpenAiError, Reply, Tool, ToolCall};
+use crate::domain::{ChatRequest, Message, OpenAiError, Reply, Tool, ToolCall};
 
 #[derive(Serialize)]
 struct ChatCompletionsRequest<'a> {
@@ -63,7 +63,52 @@ impl From<&Tool> for WireTool {
 #[derive(Serialize)]
 struct WireMessage<'a> {
     role: &'a str,
-    content: &'a str,
+    /// `null` for a turn that only calls tools: some servers reject an empty
+    /// string there.
+    content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<ReplayedCall<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
+}
+
+/// A call the model made earlier, sent back as context.
+#[derive(Serialize)]
+struct ReplayedCall<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: ReplayedFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct ReplayedFunction<'a> {
+    name: &'a str,
+    arguments: &'a str,
+}
+
+impl<'a> From<&'a Message> for WireMessage<'a> {
+    fn from(message: &'a Message) -> Self {
+        let only_calls = message.content.is_empty() && !message.tool_calls.is_empty();
+        Self {
+            role: message.role.as_str(),
+            content: (!only_calls).then_some(message.content.as_str()),
+            tool_calls: message
+                .tool_calls
+                .iter()
+                .map(|call| ReplayedCall {
+                    id: call.id.as_deref(),
+                    kind: "function",
+                    function: ReplayedFunction {
+                        name: &call.name,
+                        arguments: &call.arguments,
+                    },
+                })
+                .collect(),
+            tool_call_id: message.tool_call_id.as_deref(),
+        }
+    }
 }
 
 /// `response_format: { type: "json_schema", json_schema: { … } }` — asks the
@@ -204,14 +249,7 @@ pub(crate) async fn execute(
 ) -> Result<Reply, ProtocolError> {
     let body = ChatCompletionsRequest {
         model,
-        messages: request
-            .messages
-            .iter()
-            .map(|message| WireMessage {
-                role: message.role.as_str(),
-                content: &message.content,
-            })
-            .collect(),
+        messages: request.messages.iter().map(WireMessage::from).collect(),
         stream: sink.is_some(),
         temperature: request.temperature,
         max_tokens: request.max_output_tokens,
@@ -388,12 +426,10 @@ mod tests {
 
     #[test]
     fn serializes_the_schema_as_response_format() {
+        let message = Message::system("s");
         let body = ChatCompletionsRequest {
             model: "m",
-            messages: vec![WireMessage {
-                role: "system",
-                content: "s",
-            }],
+            messages: vec![WireMessage::from(&message)],
             stream: false,
             temperature: Some(0.0),
             max_tokens: Some(128),
