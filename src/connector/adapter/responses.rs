@@ -20,7 +20,7 @@ use super::protocol::{
 };
 use super::sse::SseDecoder;
 use super::transport::{read_body, Transport};
-use crate::domain::{ChatRequest, OpenAiError, Reply, Tool, ToolCall};
+use crate::domain::{ChatRequest, Message, OpenAiError, Reply, Role, Tool, ToolCall};
 
 /// Retries for the intermittently-gated Responses endpoint. Some providers
 /// (GitHub Copilot) answer `403` on a fraction of requests regardless of
@@ -44,8 +44,11 @@ const ARGS_DONE_EVENT: &str = "response.function_call_arguments.done";
 /// Output item type carrying user-facing text; `reasoning` and tool items do not.
 const MESSAGE_ITEM: &str = "message";
 
-/// Output item type carrying a tool call.
+/// Item type carrying a tool call, both in the output and replayed as input.
 const FUNCTION_CALL_ITEM: &str = "function_call";
+
+/// Input item type carrying a tool's result.
+const FUNCTION_OUTPUT_ITEM: &str = "function_call_output";
 
 /// Content part type holding assistant text.
 const OUTPUT_TEXT_PART: &str = "output_text";
@@ -93,10 +96,59 @@ impl From<&Tool> for WireTool {
     }
 }
 
+/// One entry of `input`. Tool calls and their results are items of their own
+/// here, not parts of a message as in Chat Completions.
 #[derive(Serialize)]
-struct InputItem<'a> {
-    role: &'a str,
-    content: &'a str,
+#[serde(untagged)]
+enum InputItem<'a> {
+    Turn {
+        role: &'a str,
+        content: &'a str,
+    },
+    /// Sent without the output item's own `id`: a server that sees one expects
+    /// the reasoning item that came with it, which callers never receive.
+    Call {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<&'a str>,
+        name: &'a str,
+        arguments: &'a str,
+    },
+    Output {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<&'a str>,
+        output: &'a str,
+    },
+}
+
+impl<'a> InputItem<'a> {
+    /// The items for one message: its text, then each call it made.
+    fn from_message(message: &'a Message) -> Vec<Self> {
+        if message.role == Role::Tool {
+            return vec![Self::Output {
+                kind: FUNCTION_OUTPUT_ITEM,
+                call_id: message.tool_call_id.as_deref(),
+                output: &message.content,
+            }];
+        }
+        let mut items = Vec::with_capacity(1 + message.tool_calls.len());
+        if !message.content.is_empty() || message.tool_calls.is_empty() {
+            items.push(Self::Turn {
+                role: message.role.as_str(),
+                content: &message.content,
+            });
+        }
+        items.extend(message.tool_calls.iter().map(|call| Self::Call {
+            kind: FUNCTION_CALL_ITEM,
+            call_id: call.id.as_deref(),
+            name: &call.name,
+            arguments: &call.arguments,
+        }));
+        items
+    }
 }
 
 #[derive(Serialize)]
@@ -224,10 +276,7 @@ pub(crate) async fn execute(
         input: request
             .messages
             .iter()
-            .map(|message| InputItem {
-                role: message.role.as_str(),
-                content: &message.content,
-            })
+            .flat_map(InputItem::from_message)
             .collect(),
         stream: sink.is_some(),
         temperature: request.temperature,
@@ -478,7 +527,7 @@ mod tests {
         // the top-level `response_format` Chat Completions uses.
         let body = ResponsesRequest {
             model: "m",
-            input: vec![InputItem {
+            input: vec![InputItem::Turn {
                 role: "user",
                 content: "hi",
             }],

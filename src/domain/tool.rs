@@ -48,8 +48,9 @@ impl Tool {
 /// is what you want.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
-    /// Provider-assigned id, when one was supplied. Echo it back when reporting
-    /// the tool's result, so the model can match them up.
+    /// Provider-assigned id, when one was supplied. It lets the model match a
+    /// result to its call; [`Message::tool_result`](super::Message::tool_result)
+    /// echoes it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub name: String,

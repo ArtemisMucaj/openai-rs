@@ -99,6 +99,26 @@ match client.chat_with_tools(&request).await? {
 token by token, while a tool call is accumulated and delivered whole — half an
 argument string is not something a caller can act on.
 
+To answer the calls, add the model's turn and one result per call, then send the
+request again:
+
+```rust
+use openai_rs::Message;
+
+let mut request = request;
+let answer = loop {
+    match client.chat_with_tools(&request).await? {
+        Reply::Text(answer) => break answer,
+        Reply::ToolCalls(calls) => {
+            request.messages.push(Message::assistant_tool_calls(calls.clone()));
+            for call in &calls {
+                request.messages.push(Message::tool_result(call, run(call)));
+            }
+        }
+    }
+};
+```
+
 `arguments` stays the raw string the wire carried rather than a parsed value.
 Models emit almost-JSON often enough that parsing here would force this crate to
 decide what to do about it, which is the caller's decision; `parse_arguments()`
